@@ -1,0 +1,199 @@
+name: Subscription Update
+
+on:
+  # schedule:
+  #   - cron: '19 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: subscription-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Update subscription files
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # || ====================================================== ||
+          # ||  Subscription Update V1.0.0                            ||
+          # || ====================================================== ||
+
+          # === Output ===
+          OUTPUT_DIR="list2"
+          mkdir -p "$OUTPUT_DIR"
+
+          SUB_FILE="$OUTPUT_DIR/sub.txt"
+          HEAD_FILE="$OUTPUT_DIR/head.txt"
+          LINK_FILE="$OUTPUT_DIR/link.txt"
+
+          # === 1. Download subscription ===
+          echo "----------------------------------------"
+          echo "🔵 Downloading subscription"
+
+          HTTP_CODE=$(curl -sSL --compressed --connect-timeout 10 --max-time 30 \
+              -X GET "https://app.artemidax.cc/ew7mvYvYzDnLhaG_" \
+              -H "User-Agent: INCY/3.9.9/Windows" \
+              -H "x-hwid: 270DD26E-160D-4257-B8AC-654800E12F24" \
+              -H "x-device-os: Windows" \
+              -H "x-ver-os: 11.0" \
+              -H "x-device-model: Mst" \
+              -o "$SUB_FILE" \
+              -D "$HEAD_FILE" \
+              -w "%{http_code}" || echo "000")
+
+          if [[ "$HTTP_CODE" =~ ^[2][0-9][0-9]$ ]]; then
+              echo "       🟢 Ok [HTTP $HTTP_CODE]"
+          else
+              echo "       🔴 Fail [HTTP $HTTP_CODE]"
+              exit 1
+          fi
+
+          # === 2. Convert JSON -> vless links ===
+          echo "----------------------------------------"
+          echo "🔵 Converting JSON -> vless links"
+
+          pwsh -NoProfile -Command '
+            $InputFile  = "list2/sub.txt"
+            $OutputFile = "list2/link.txt"
+
+            $profiles = Get-Content $InputFile -Raw -Encoding UTF8 | ConvertFrom-Json
+
+            $skipProtocols = @("freedom","blackhole","loopback")
+            $skipTags      = @("direct","block","lb-2","lb-3","lb-4","lb-5")
+
+            $links = New-Object System.Collections.Generic.List[string]
+            $skippedProfiles = New-Object System.Collections.Generic.List[string]
+
+            foreach ($profile in $profiles) {
+                $remark = $profile.remarks
+                if (-not $remark) { $remark = "profile" }
+
+                # пропускаем профили с автовыбором (балансировщик AUTO)
+                $hasAutoBalancer = $false
+                if ($profile.routing -and $profile.routing.balancers) {
+                    foreach ($b in $profile.routing.balancers) {
+                        if ($b.tag -eq "AUTO") { $hasAutoBalancer = $true; break }
+                    }
+                }
+                if ($hasAutoBalancer) {
+                    $skippedProfiles.Add($remark)
+                    continue
+                }
+
+                foreach ($ob in $profile.outbounds) {
+                    if ($skipProtocols -contains $ob.protocol) { continue }
+                    if ($skipTags      -contains $ob.tag)      { continue }
+                    if ($ob.protocol -ne "vless") { continue }
+
+                    $vnext = $ob.settings.vnext
+                    if (-not $vnext) { continue }
+
+                    $addr = $vnext[0].address
+                    $port = $vnext[0].port
+                    $user = $vnext[0].users[0]
+                    $uuid = $user.id
+                    $flow = $user.flow
+                    $enc  = $user.encryption
+                    if (-not $enc) { $enc = "none" }
+
+                    $ss = $ob.streamSettings
+                    if (-not $ss) { continue }
+
+                    $net  = $ss.network
+                    $sec  = $ss.security
+                    $sni  = ""; $pbk = ""; $sid = ""; $fp = ""; $svc = ""; $type = ""; $gun = $false
+
+                    if ($sec -eq "reality" -and $ss.realitySettings) {
+                        $sni = $ss.realitySettings.serverName
+                        $pbk = $ss.realitySettings.publicKey
+                        $sid = $ss.realitySettings.shortId
+                        $fp  = $ss.realitySettings.fingerprint
+                    }
+
+                    if ($net -eq "grpc" -and $ss.grpcSettings) {
+                        $svc = $ss.grpcSettings.serviceName
+                        if ($ss.grpcSettings.mode -eq $true) { $gun = $true }
+                        $type = "grpc"
+                    } elseif ($net -eq "tcp") {
+                        $type = "tcp"
+                    } else {
+                        $type = $net
+                    }
+
+                    $q = New-Object System.Collections.Generic.List[string]
+                    $q.Add("encryption=$enc")
+                    $q.Add("security=$sec")
+                    if ($flow) { $q.Add("flow=$flow") }
+                    $q.Add("type=$type")
+                    if ($svc)  { $q.Add("serviceName=$svc") }
+                    if ($gun)  { $q.Add("mode=gun") }
+                    if ($sni)  { $q.Add("sni=$sni") }
+                    if ($pbk)  { $q.Add("pbk=$pbk") }
+                    if ($sid)  { $q.Add("sid=$sid") }
+                    if ($fp)   { $q.Add("fp=$fp") }
+
+                    $query = ($q -join "&")
+                    $label = "$remark | $($ob.tag)"
+                    $labelEnc = [System.Uri]::EscapeDataString($label)
+
+                    $link = "vless://$uuid@${addr}:${port}?$query#$labelEnc"
+                    $links.Add($link)
+                }
+            }
+
+            $links = $links | Sort-Object -Unique
+            $links | Out-File -FilePath $OutputFile -Encoding UTF8
+
+            Write-Host "       🟢 Links: $($links.Count) -> $OutputFile"
+            if ($skippedProfiles.Count -gt 0) {
+                Write-Host "       🟡 Skipped AUTO profiles: $($skippedProfiles -join ", ")"
+            }
+          '
+
+          echo "----------------------------------------"
+
+          # === 3. Check if files changed ===
+          git -C "$GITHUB_WORKSPACE" add list2/
+
+          if git -C "$GITHUB_WORKSPACE" diff --cached --quiet; then
+            echo "No changes detected"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Changes detected"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit and push if changed
+        if: steps.prepare.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Actions"
+
+          git add list2/
+
+          git commit -m "Update $(TZ='Asia/Yekaterinburg' date '+%H:%M:%S [GMT%z] | %d.%m.%Y')"
+
+          # Пуш обратно в GitHub
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+          echo "🟢 Changes committed and pushed"
